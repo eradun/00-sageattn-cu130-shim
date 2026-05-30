@@ -1,70 +1,84 @@
-# sageattn-cu130-shim
+# 00-sageattn-cu130-shim
 
-Tiny ComfyUI custom node that installs a bundled SageAttention 2.2.0 wheel
-(cu13, cp311, Linux x86_64 with sm_80 + sm_89 kernels) into a local
-site-packages directory at custom-node import time.
+ComfyUI custom node that exposes a bundled SageAttention 2.2.0 build
+(cu13, cp311, sm_89 for NVIDIA L40S Ada Lovelace) without running pip at
+runtime.
 
 Targets ComfyDeploy machines on machine-builder v4 (torch 2.11.0+cu130,
-Python 3.11, L40S Ada Lovelace).
+Python 3.11, L40S). The `00-` prefix ensures alphabetical load priority
+ahead of `ComfyUI-WanVideoWrapper`, whose `attention.py` does
+`from sageattention import sageattn` at module-load time and captures the
+result permanently — so sage MUST be importable BEFORE kijai loads.
 
-## Why you need this
+## Why a static payload (not pip install)
 
-ComfyDeploy ships only `sdpa` (PyTorch built-in) on the default image. Sage
-gives 1.5–2× on Wan 2.2 model loaders and similar diffusion samplers. The
-official paths to install it are all gated:
+The previous version of this shim ran `pip install --target` at every
+container cold start. That added ~49s to boot, which negated any speedup
+sage offered on short renders. This version commits the unpacked sage
+payload to the repo so:
 
-- `prestart_command: "pip install sageattention"` → 403 on Free /
-  Pay-as-you-go plans (Pro tier required).
-- Custom-node `install_type: git-clone` clones the repo but does NOT run
-  `pip install -e .` automatically.
-- Workflow widget `attention_mode: "sageattn"` with sage missing → crashes
-  the loader.
+1. ComfyDeploy clones the repo at machine BUILD time (one cost, cached).
+2. At runtime the shim just does `sys.path.insert(0, sage_payload)` and
+   imports — no subprocess, no pip, no Triton-or-pip dependency at boot.
+3. Cold start matches the sdpa baseline. Sage is "free to leave on" even
+   on workloads where it doesn't speed anything up.
 
-This shim works around all three by bundling the wheel and installing it
-at runtime via `pip install --target`. No Pro plan, no network egress
-required at install time.
+## Payload
+
+`sage_payload/sageattention/` — extracted from
+`sageattention-2.2.0+cu13-cp311-cp311-linux_x86_64.whl`
+([snw35/sageattention-wheel](https://github.com/snw35/sageattention-wheel)
+release `cu12-2.2.0-cu13-2.2.0`, 2026-01-30).
+
+Pruned to L40S essentials:
+
+| File | Size | Kept? |
+|---|---|---|
+| `_qattn_sm89.cpython-311-x86_64-linux-gnu.so` | 24.9 MB | ✅ L40S target |
+| `_fused.cpython-311-x86_64-linux-gnu.so` | 10.9 MB | ✅ Required |
+| `_qattn_sm80.cpython-311-x86_64-linux-gnu.so` | 17.9 MB | ❌ A100 (not used) |
+| `_qattn_sm90.cpython-311-x86_64-linux-gnu.so` | — | ❌ H100 (not used) |
+| Python source + Triton kernels | <100 KB | ✅ |
+
+Total ~34 MB. `core.py` wraps each arch import in `try/except`, so
+dropping non-L40S archs is safe — `SM80_ENABLED = False` on this build,
+and sageattn() dispatch routes to the sm89 path on any L40S.
 
 ## How it works
 
-ComfyUI imports every custom node at startup. This module's `__init__.py`:
+1. ComfyUI walks `custom_nodes/` alphabetically. Directory
+   `00-sageattn-cu130-shim` loads FIRST.
+2. This module's `__init__.py` inserts `sage_payload/` at sys.path[0]
+   and imports `sageattention` to verify.
+3. Logs `[00-sageattn-cu130-shim] OK: sageattention exposed from <path>`.
+4. When `ComfyUI-WanVideoWrapper` loads next, its
+   `wanvideo/modules/attention.py` does `from sageattention import
+   sageattn` — finds our bundled package and captures the real function.
+5. Workflows with `attention_mode: "sageattn"` on `WanVideoModelLoader`
+   use sage; others use whatever they specify.
 
-1. Tries `from sageattention import sageattn` — no-op if already importable.
-2. Checks the local cache dir `./site_packages/` for a previous install.
-3. Falls through to `pip install --target ./site_packages <bundled_wheel>`.
-4. Adds `./site_packages` to `sys.path` and verifies the import.
-5. If any step fails, logs the failure and returns — never blocks ComfyUI
-   startup. kijai's loader falls back to sdpa (the current production state).
+If any step fails, the shim logs `[00-sageattn-cu130-shim] FAIL` and
+returns — ComfyUI continues to boot, kijai falls through to sdpa, no
+regression.
 
 ## Install on ComfyDeploy
 
-Add this repo's URL to your ComfyDeploy machine's custom-nodes list (Save &
-Build). For private-repo access, embed a GitHub PAT in the URL:
+Add this repo's URL to your ComfyDeploy machine's custom-nodes list. For
+private-repo access, embed a GitHub token in the URL:
 
 ```
-https://x-access-token:<github_pat_with_repo_read>@github.com/eradun/sageattn-cu130-shim
+https://x-access-token:<github_token>@github.com/eradun/00-sageattn-cu130-shim
 ```
 
-After the machine rebuilds, set `attention_mode: "sageattn"` on the relevant
-WanVideoModelLoader nodes in your workflows.
-
-## Wheel source
-
-Wheel is from
-[snw35/sageattention-wheel](https://github.com/snw35/sageattention-wheel)
-release `cu12-2.2.0-cu13-2.2.0` (2026-01-30). Built by the maintainer on a
-40-series Nvidia GPU (Ada Lovelace = sm_89). Contains:
-
-- `_qattn_sm89.cpython-311-x86_64-linux-gnu.so` (24.9 MB) ← L40S target
-- `_qattn_sm80.cpython-311-x86_64-linux-gnu.so` (17.9 MB) ← A100 bonus
-- `_fused.cpython-311-x86_64-linux-gnu.so` (10.9 MB)
+After the machine rebuilds, set `attention_mode: "sageattn"` on the
+relevant `WanVideoModelLoader` nodes in your workflows.
 
 ## Precedent
 
 Same pattern as
-[eradun/disable-xformers-shim](https://github.com/eradun/disable-xformers-shim) —
-that proves arbitrary Python (including `subprocess` and pip operations)
-executes from a ComfyDeploy custom-node `__init__.py` at runtime.
+[eradun/disable-xformers-shim](https://github.com/eradun/disable-xformers-shim).
 
 ## License
 
-Shim code: Apache 2.0. Bundled wheel: see SageAttention's Apache 2.0 license.
+Shim code: Apache 2.0. Bundled payload: see SageAttention's Apache 2.0
+license in `sage_payload/sageattention-2.2.0+cu13.dist-info/licenses/`.
